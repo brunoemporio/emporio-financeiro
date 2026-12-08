@@ -58,23 +58,61 @@ function combinarEstados(base,local,remoto,caminho='dados',registro=false){
  }
  throw Error('Dois computadores alteraram o mesmo registro ('+caminho+'). Nenhuma alteração desta gravação foi enviada. Confira esse registro antes de tentar novamente.');
 }
-async function loadCloud(){
- if(!supa)return false;
+// Arquiva antes de liberar espaço. Nenhuma cópia é removida sem commit.
+async function arquivarBackupsFinanceiro(localAnterior, remoto){
+ const prefixo='emporio_financeiro_backup_';
+ const copias=[];
+ for(let i=0;i<localStorage.length;i++){
+  const chave=localStorage.key(i);
+  if(chave.startsWith(prefixo))copias.push({chave,valor:localStorage.getItem(chave)});
+ }
+ let diferente=false;
+ if(localAnterior){
+  try{diferente=!estadosIguais(JSON.parse(localAnterior),remoto)}catch(e){diferente=true}
+ }
+ if(diferente)copias.push({chave:prefixo+'resgate_'+Date.now(),valor:localAnterior});
+ if(!copias.length)return;
+ const arquivo=await new Promise((resolve,reject)=>{
+  const req=indexedDB.open('emporio_financeiro_backups',1);
+  req.onupgradeneeded=()=>req.result.createObjectStore('copias',{keyPath:'chave'});
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error);
+  req.onblocked=()=>reject(Error('Feche outras abas para abrir o arquivo de backups.'));
+ });
+ try{
+  await new Promise((resolve,reject)=>{
+   const tx=arquivo.transaction('copias','readwrite');
+   tx.oncomplete=resolve;
+   tx.onabort=()=>reject(tx.error||Error('Não foi possível preservar os backups.'));
+   tx.onerror=()=>{};
+   const store=tx.objectStore('copias');
+   for(const copia of copias)store.put(copia);
+  });
+ }finally{arquivo.close()}
+ // Confere novamente para não remover uma cópia alterada em outra aba.
+ for(const copia of copias){
+  if(localStorage.getItem(copia.chave)===copia.valor)localStorage.removeItem(copia.chave);
+ }
+}
+
+let erroCarregamento="",carregamentoEmCurso=null;
+function loadCloud(){
+ if(carregamentoEmCurso)return carregamentoEmCurso;
+ carregamentoEmCurso=carregarBanco().finally(()=>{carregamentoEmCurso=null});
+ return carregamentoEmCurso;
+}
+async function carregarBanco(){
+ if(!supa){cloudLoaded=false;erroCarregamento="Não foi possível iniciar a conexão com o banco. Tente novamente.";return false;}
  try{
   let {data,error}=await supa.from('app_state').select('data,updated_at').eq('id',CLOUD_ROW_ID).maybeSingle();if(error)throw error;
   if(data&&data.data){
    const localAnterior=localStorage.getItem('emporio_financeiro_integrado_v1');
-   if(localAnterior&&localAnterior!==JSON.stringify(data.data)){
-    // Guarda a cópia anterior antes de carregar o banco, inclusive pendências antigas.
-    const chaveBackup='emporio_financeiro_backup_'+Date.now();
-    localStorage.setItem(chaveBackup,localAnterior);
-    localStorage.setItem('emporio_financeiro_ultimo_backup',chaveBackup);
-   }
-   db=data.data;cloudVersion=data.updated_at;normalizeDb();cloudBase=copiarEstado(db);localStorage.setItem('emporio_financeiro_integrado_v1',JSON.stringify(db));
+   await arquivarBackupsFinanceiro(localAnterior,data.data);
+   db=data.data;cloudVersion=data.updated_at;normalizeDb();localStorage.setItem('emporio_financeiro_integrado_v1',JSON.stringify(db));cloudBase=copiarEstado(db);
   }
   else{normalizeDb();const created=await supa.from('app_state').insert({id:CLOUD_ROW_ID,data:db,updated_at:new Date().toISOString()}).select('updated_at').single();if(created.error)throw created.error;cloudVersion=created.data.updated_at;cloudBase=copiarEstado(db)}
   cloudLoaded=true;return true;
- }catch(e){console.warn('Não foi possível carregar a versão do banco.',e);cloudLoaded=true;return false}
+ }catch(e){console.warn('Não foi possível carregar a versão do banco.',e);cloudLoaded=false;cloudBase=undefined;erroCarregamento=e.name==='QuotaExceededError'?'O armazenamento do navegador está cheio. Preserve os dados locais antes de continuar.':'Não foi possível carregar o banco ou preservar a cópia local. '+e.message;return false}
 }
 let cloudWritesPending=0,contaAutoAberta=null;
 function saveCloudNow(){
@@ -105,7 +143,7 @@ function queueCloudSave(){if(!supa)return;clearTimeout(cloudSaveTimer);cloudSave
 function save(){try{normalizeDb();localStorage.setItem('emporio_financeiro_integrado_v1',JSON.stringify(db))}catch(e){alert('Não foi possível salvar os dados no navegador. Verifique o espaço disponível.');return} queueCloudSave(); renderAll()}
 function openModal(t,h){contaAutoAberta=null;$('modalTitle').textContent=t;$('modalBody').innerHTML=h;$('modal').classList.remove('hidden')} function closeModal(){contaAutoAberta=null;$('modal').classList.add('hidden')} $('close').onclick=closeModal;
 function showHub(){$('login').classList.add('hidden');$('app').classList.add('hidden');$('hub').classList.remove('hidden')} function openModule(m){mod=m;$('hub').classList.add('hidden');$('app').classList.remove('hidden');setupModule();renderAll()}
-$('enter').onclick=async()=>{if(!cloudLoaded){$('err').textContent='Conectando ao banco de dados...';await loadCloud();$('err').textContent=''}if($('pass').value===db.config.senha)showHub();else $('err').textContent='Senha incorreta.'}; $('pass').addEventListener('keydown',e=>{if(e.key==='Enter')$('enter').click()}); $('openReceber').onclick=()=>openModule('receber'); $('openPagar').onclick=()=>openModule('pagar'); $('openCheques').onclick=()=>openChequesModule(); $('hubLogout').onclick=()=>location.reload(); $('logout').onclick=()=>location.reload(); $('backHub').onclick=()=>showHub(); $('menu').onclick=()=>$('side').classList.toggle('show'); $('date').textContent=new Date().toLocaleDateString('pt-BR',{weekday:'long',day:'2-digit',month:'2-digit',year:'numeric'});
+$('enter').onclick=async()=>{if(!cloudLoaded||cloudBase===undefined){$('err').textContent='Conectando ao banco de dados...';if(!await loadCloud()){$('err').textContent=erroCarregamento;return;}$('err').textContent=''}if($('pass').value===db.config.senha)showHub();else $('err').textContent='Senha incorreta.'}; $('pass').addEventListener('keydown',e=>{if(e.key==='Enter')$('enter').click()}); $('openReceber').onclick=()=>openModule('receber'); $('openPagar').onclick=()=>openModule('pagar'); $('openCheques').onclick=()=>openChequesModule(); $('hubLogout').onclick=()=>location.reload(); $('logout').onclick=()=>location.reload(); $('backHub').onclick=()=>showHub(); $('menu').onclick=()=>$('side').classList.toggle('show'); $('date').textContent=new Date().toLocaleDateString('pt-BR',{weekday:'long',day:'2-digit',month:'2-digit',year:'numeric'});
 document.querySelectorAll('.nav button').forEach(btn=>btn.onclick=()=>{document.querySelectorAll('.nav button').forEach(b=>b.classList.remove('active'));btn.classList.add('active');document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));$(btn.dataset.page).classList.add('active');$('title').textContent=btn.textContent.replace(/[📊👥🏢💰🧾📄⚙️]/g,'').trim();$('side').classList.remove('show');renderAll()});
 function setupModule(){let c=cfg();$('modBadge').innerHTML=`<b>${c.cor} ${c.nome}</b><span class="muted">Módulo separado</span>`;$('navPessoas').innerHTML=(mod==='receber'?'👥 ':'🏢 ')+c.pessoas;$('newPessoa').textContent='+ Novo '+c.pessoa.toLowerCase();$('search').placeholder='Buscar '+c.pessoa.toLowerCase()+'...';$('lblTotal').textContent=c.total;$('lblPagoMes').textContent=c.acaoMes;$('rankingTitle').textContent=c.ranking;$('thPessoa').textContent=c.pessoa;$('boletoPessoaTh').textContent=c.pessoa;$('boletoTitle').textContent=c.boleto;$('newMov').textContent='+ '+c.movManual;$('newPay').textContent=c.payBtn;$('contaHelp').textContent=`Lance ${c.mov.toLowerCase()}s ou ${c.pay.toLowerCase()}s escolhendo um ${c.pessoa.toLowerCase()}.`;if($('ledgerSearch'))$('ledgerSearch').placeholder='Buscar '+c.pessoa.toLowerCase()+' no extrato...';if($('boletoSearch'))$('boletoSearch').placeholder=mod==='pagar'?'Buscar fornecedor e/ou valor (ex.: Futura 1.250,50)':'Buscar cliente nos boletos...';$('newRomaneio').style.display=mod==='receber'?'inline-block':'none';$('importarPedidos').style.display=mod==='receber'?'inline-block':'none';document.querySelectorAll('.nav button').forEach(b=>b.classList.remove('active'));document.querySelector('.nav button[data-page="dashboard"]').classList.add('active');document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));$('dashboard').classList.add('active');$('title').textContent='Dashboard'}
 function pessoaNome(id){return (M().pessoas.find(c=>c.id===id)||{}).nome||(mod==='receber'?'Cliente removido':'Fornecedor removido')} function isBoletoReceipt(l){return l.tipo==='pagamento_boleto'} function boletoNota(b){return b&&b.nota?'NF '+b.nota+' - ':''} function boletoDesc(b){return boletoNota(b)+'Boleto '+(b.parcela||'')} function boletoPaymentLanc(b,id){return{id:id||uid(),pessoa_id:b.pessoa_id,tipo:'pagamento_boleto',data:b.pago_em||today(),valor:toNum(b.valor),desc:boletoDesc(b),obs:b.obs||'',boleto_id:b.id,nota:b.nota||''}}
@@ -308,7 +346,7 @@ window.addEventListener('focus',atualizarAutomaticamente);
 window.addEventListener('online',atualizarAutomaticamente);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)atualizarAutomaticamente()});
 
-loadCloud().then(ok=>{if(ok){$('empresa').value=db.config.empresa||'';renderAll()}});
+loadCloud().then(ok=>{if(ok){$('empresa').value=db.config.empresa||'';renderAll()}else $('err').textContent=erroCarregamento});
 })();
 </script>
 </body>
